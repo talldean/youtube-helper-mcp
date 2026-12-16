@@ -1,7 +1,7 @@
 [project]
 name = "youtube-helper-mcp"
-version = "0.1.2"
-description = "An MCP server for reading YouTube: video metadata, transcripts, search, channels and public playlists."
+version = "0.2.0"
+description = "An MCP server for YouTube: video metadata, transcripts, search, channels, and reading and editing playlists."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ dependencies = [
 
 [project.scripts]
 youtube-helper-mcp = "youtube_helper_mcp.server:main"
+youtube-helper-mcp-authorize = "youtube_helper_mcp.oauth:authorize"
 
 [build-system]
 requires = ["hatchling"]

@@ -1,13 +1,17 @@
-"""youtube-helper-mcp — an MCP server for reading YouTube.
+"""youtube-helper-mcp — an MCP server for YouTube.
 
 Fetches video metadata and transcripts, searches videos, reads channels, and
-reads and exports public playlists. Everything except get_transcript needs a
-YouTube Data API v3 key in the YOUTUBE_API_KEY environment variable.
+reads and exports playlists. With an optional Google sign-in (see oauth.py) it
+also reads your private playlists and creates and edits playlists.
+
+Reading public data needs a YouTube Data API v3 key in the YOUTUBE_API_KEY
+environment variable, or the Google sign-in. get_transcript needs neither.
 """
 import functools
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -17,18 +21,25 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from youtube_transcript_api import YouTubeTranscriptApi
 
+from . import oauth
+
 mcp = MCPServer(
     "youtube-helper",
     instructions=(
-        "Reads public YouTube data. Use get_transcript to summarize a video, "
+        "Reads YouTube data. Use get_transcript to summarize a video, "
         "get_channel_uploads (cheap) rather than search_videos (costs 100 of "
         "the 10,000 daily API quota units) to see what a channel posted, and "
-        "get_playlist_items / export_playlist for public playlists. Private "
-        "data (Watch Later, Liked videos, private playlists) is not reachable."
+        "get_playlist_items / export_playlist for playlists. If the user has "
+        "signed in to Google (check with sign_in_status), their own private "
+        "playlists are readable and can be named by title, and the playlist "
+        "editing tools work; each edit costs 50 quota units. Watch Later is "
+        "never reachable."
     ),
 )
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
+WRITE = ToolAnnotations(readOnlyHint=False, openWorldHint=True)
+DESTROY = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 
 
 def tool(**options: Any):
@@ -83,31 +94,69 @@ _PRIVATE_PLAYLIST_IDS = {
 }
 
 
-def _api_get(endpoint: str, **params) -> dict:
-    """Call a YouTube Data API v3 endpoint, injecting the API key."""
-    if not YOUTUBE_API_KEY:
+def _error_detail(response: requests.Response) -> str:
+    # Surface Google's own reason ("quotaExceeded", "keyInvalid", ...) rather
+    # than a bare 403, since those are the failures the user has to act on.
+    try:
+        error = response.json()["error"]
+        reason = error["errors"][0].get("reason", "")
+        return f"{error.get('message', '')} (reason: {reason})"
+    except (ValueError, KeyError, IndexError, TypeError):
+        return response.text[:300]
+
+
+def _request(
+    method: str,
+    endpoint: str,
+    params: Optional[dict] = None,
+    body: Optional[dict] = None,
+    signed_in: bool = False,
+) -> dict:
+    """Call a YouTube Data API v3 endpoint.
+
+    Uses the Google sign-in when there is one, otherwise the API key. Pass
+    signed_in=True for calls that only work with the sign-in (anything that
+    writes, or asks for "mine").
+    """
+    params = dict(params or {})
+    headers = {}
+    token = None
+    try:
+        token = oauth.access_token()
+    except oauth.NotSignedIn:
+        # A broken sign-in must not take the public, key-only tools down with it.
+        if signed_in or not YOUTUBE_API_KEY:
+            if signed_in or oauth.creds_path().exists():
+                raise
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    elif YOUTUBE_API_KEY:
+        params["key"] = YOUTUBE_API_KEY
+    else:
         raise RuntimeError(
             "YOUTUBE_API_KEY is not set, so only get_transcript works. Getting a "
             "free key takes about five minutes; step-by-step instructions: "
             "https://github.com/talldean/youtube-helper-mcp#getting-a-youtube-api-key"
         )
 
-    response = requests.get(
-        f"{API_BASE}/{endpoint}",
-        params={**params, "key": YOUTUBE_API_KEY},
-        timeout=15,
-    )
-    if not response.ok:
-        # Surface Google's own reason ("quotaExceeded", "keyInvalid", ...) rather
-        # than a bare 403, since those are the failures the user has to act on.
-        try:
-            error = response.json()["error"]
-            reason = error["errors"][0].get("reason", "")
-            detail = f"{error.get('message', '')} (reason: {reason})"
-        except (ValueError, KeyError, IndexError):
-            detail = response.text[:300]
-        raise RuntimeError(f"YouTube API error {response.status_code}: {detail}")
-    return response.json()
+    # playlistItems writes intermittently fail with 409 or 5xx (a long-standing
+    # YouTube API quirk), so retry those a few times with a growing pause.
+    for attempt in range(4):
+        response = requests.request(
+            method, f"{API_BASE}/{endpoint}", params=params, json=body, headers=headers, timeout=20
+        )
+        if response.ok:
+            return response.json() if response.content else {}
+        retryable = method != "GET" and response.status_code in (409, 500, 503)
+        if not retryable or attempt == 3:
+            break
+        time.sleep(2 ** (attempt + 1))
+    raise RuntimeError(f"YouTube API error {response.status_code}: {_error_detail(response)}")
+
+
+def _api_get(endpoint: str, **params) -> dict:
+    """GET a YouTube Data API v3 endpoint."""
+    return _request("GET", endpoint, params)
 
 
 def extract_video_id(video_url_or_id: str) -> str:
@@ -320,24 +369,94 @@ def get_channel_info(channel: str) -> dict:
     }
 
 
-def extract_playlist_id(playlist_url_or_id: str) -> str:
-    """Turn a playlist URL or bare playlist ID into a playlist ID."""
-    value = playlist_url_or_id.strip()
+# YouTube's list of "my playlists" lags a few seconds behind a create, rename or
+# delete. Remember this process's own recent changes so the next call can find
+# a playlist that was only just made.
+_recent_playlists: dict[str, tuple[float, Optional[dict]]] = {}
+_RECENT_SECONDS = 120
+
+
+def _remember_playlist(playlist_id: str, item: Optional[dict]) -> None:
+    """Record a playlist this process just created/changed (item) or deleted (None)."""
+    _recent_playlists[playlist_id] = (time.time(), item)
+
+
+def _my_playlists() -> list[dict]:
+    """Every playlist in the signed-in account (needs the Google sign-in)."""
+    items: list[dict] = []
+    page_token = None
+    while True:
+        params = {"part": "snippet,contentDetails,status", "mine": "true", "maxResults": 50}
+        if page_token:
+            params["pageToken"] = page_token
+        page = _request("GET", "playlists", params, signed_in=True)
+        items.extend(page.get("items", []))
+        page_token = page.get("nextPageToken")
+        if not page_token:
+            break
+
+    for playlist_id, (when, item) in list(_recent_playlists.items()):
+        if time.time() - when > _RECENT_SECONDS:
+            del _recent_playlists[playlist_id]
+            continue
+        items = [existing for existing in items if existing["id"] != playlist_id]
+        if item is not None:
+            items.insert(0, item)
+    return items
+
+
+def _my_playlist_by_title(title: str) -> Optional[str]:
+    """ID of the signed-in account's playlist with this title, if exactly one fits."""
+    wanted = title.strip().casefold()
+    playlists = _my_playlists()
+    exact = [p for p in playlists if p["snippet"]["title"].strip().casefold() == wanted]
+    if len(exact) == 1:
+        return exact[0]["id"]
+    if len(exact) > 1:
+        raise ValueError(
+            f"{len(exact)} of your playlists are titled {title!r}. Use the playlist's URL or ID."
+        )
+    partial = [p for p in playlists if wanted in p["snippet"]["title"].casefold()]
+    if len(partial) == 1:
+        return partial[0]["id"]
+    return None
+
+
+def extract_playlist_id(playlist: str) -> str:
+    """Turn a playlist URL, a bare playlist ID, or (when signed in to Google)
+    the title of one of your own playlists into a playlist ID."""
+    value = playlist.strip()
+    signed_in = oauth.is_signed_in()
 
     match = _PLAYLIST_ID_RE.search(value)
     if match:
         value = match.group(1)
-    elif value.startswith("http") or not re.fullmatch(r"[A-Za-z0-9_-]{2,}", value):
-        raise ValueError(
-            f"Could not extract a YouTube playlist ID from: {playlist_url_or_id}"
-        )
+    else:
+        looks_like_id = bool(re.fullmatch(r"[A-Za-z0-9_-]{2,}", value)) and not value.startswith("http")
+        if signed_in and not value.startswith("http"):
+            # A title wins over an ID: "sleep" is far more likely your playlist's
+            # name than a playlist ID.
+            found = _my_playlist_by_title(value)
+            if found:
+                return found
+        if not looks_like_id:
+            hint = (
+                " It also matches none of your own playlists' titles."
+                if signed_in
+                else " (Naming one of your own playlists by title needs the Google sign-in.)"
+            )
+            raise ValueError(f"Could not find a YouTube playlist from: {playlist}.{hint}")
 
-    if value in _PRIVATE_PLAYLIST_IDS:
+    if value == "WL":
+        raise ValueError(
+            "Watch Later (WL) cannot be read or changed through the YouTube Data "
+            "API at all, even when signed in."
+        )
+    if value in _PRIVATE_PLAYLIST_IDS and not signed_in:
         raise ValueError(
             f"{_PRIVATE_PLAYLIST_IDS[value]} ({value}) is a private, per-account "
-            "playlist that the YouTube Data API cannot read with an API key, even "
-            "for your own account. Reading it needs OAuth sign-in, which this "
-            "server does not do."
+            "playlist that an API key cannot read. It needs the Google sign-in: "
+            "run `youtube-helper-mcp-authorize` once in a terminal."
         )
     return value
 
@@ -348,9 +467,15 @@ def _playlist_meta(playlist_id: str) -> dict:
         "playlists", part="snippet,contentDetails", id=playlist_id
     ).get("items", [])
     if not items:
+        if oauth.is_signed_in():
+            raise ValueError(
+                f"No playlist found for ID: {playlist_id}. It may be deleted, or "
+                "private in an account other than the one signed in."
+            )
         raise ValueError(
-            f"No public playlist found for ID: {playlist_id}. It may be private, "
-            "unlisted, or deleted — an API key can only read public playlists."
+            f"No public playlist found for ID: {playlist_id}. It may be private "
+            "or deleted — an API key can only read public playlists. Your own "
+            "private playlists need the Google sign-in (`youtube-helper-mcp-authorize`)."
         )
     item = items[0]
     return {
@@ -401,7 +526,7 @@ def _playlist_items(playlist_id: str, max_results: int) -> list[dict]:
 
     while len(videos) < max_results:
         params = {
-            "part": "snippet,contentDetails",
+            "part": "id,snippet,contentDetails",
             "playlistId": playlist_id,
             "maxResults": min(50, max_results - len(videos)),
         }
@@ -427,6 +552,7 @@ def _playlist_items(playlist_id: str, max_results: int) -> list[dict]:
             }
             if artist != raw_channel:
                 entry["channel_raw"] = raw_channel
+            entry["_item_id"] = item["id"]  # internal; stripped before returning
             videos.append(entry)
 
         page_token = page.get("nextPageToken")
@@ -434,6 +560,11 @@ def _playlist_items(playlist_id: str, max_results: int) -> list[dict]:
             break
 
     return videos
+
+
+def _public(videos: list[dict]) -> list[dict]:
+    """Drop internal fields before a track list goes back to the client."""
+    return [{k: v for k, v in video.items() if not k.startswith("_")} for video in videos]
 
 
 def _count_unavailable(videos: list[dict]) -> int:
@@ -458,7 +589,7 @@ def get_channel_uploads(channel: str, max_results: int = 10) -> list[dict]:
     """
     max_results = max(1, min(int(max_results), 200))
     uploads_playlist_id = get_channel_info(channel)["uploads_playlist_id"]
-    videos = _playlist_items(uploads_playlist_id, max_results)
+    videos = _public(_playlist_items(uploads_playlist_id, max_results))
 
     # Enrich the first page's worth with duration/views; beyond 50 it isn't
     # worth the extra round trips.
@@ -470,16 +601,21 @@ def get_channel_uploads(channel: str, max_results: int = 10) -> list[dict]:
 
 @tool(annotations=READ)
 def get_playlist_items(playlist: str, max_results: int = 100) -> dict:
-    """List the videos in a public YouTube playlist, in playlist order.
+    """List the videos in a YouTube playlist, in playlist order.
+
+    Public playlists always work. When signed in to Google, your own private
+    playlists and Liked videos work too, and you can name one of your
+    playlists by its title.
 
     Args:
-        playlist: A playlist URL (anything with `list=`) or a bare playlist ID.
+        playlist: A playlist URL (anything with `list=`), a bare playlist ID,
+            or the title of one of your own playlists.
         max_results: How many videos to return, 1-5000. Defaults to 100.
     """
     max_results = max(1, min(int(max_results), 5000))
     playlist_id = extract_playlist_id(playlist)
     meta = _playlist_meta(playlist_id)
-    videos = _playlist_items(playlist_id, max_results)
+    videos = _public(_playlist_items(playlist_id, max_results))
 
     # Enrich the first page's worth with duration/views; beyond 50 it isn't
     # worth the extra round trips.
@@ -551,14 +687,16 @@ def _write_playlist_export(meta: dict, videos: list[dict]) -> dict:
 
 @tool()
 def export_playlist(playlist: str, max_results: int = 500) -> dict:
-    """Export a public playlist's track list — positions, titles, channels, video
+    """Export a playlist's track list — positions, titles, channels, video
     IDs and URLs — to <slug>.json and <slug>.md files, so other Claude sessions
     and tools can read it. Files go to ~/youtube-helper-mcp/playlists/ unless the
     YOUTUBE_EXPORT_DIR environment variable names another folder. Returns the
-    file paths and the track list.
+    file paths and the track list. Private playlists of your own need the
+    Google sign-in.
 
     Args:
-        playlist: A playlist URL (anything with `list=`) or a bare playlist ID.
+        playlist: A playlist URL (anything with `list=`), a bare playlist ID,
+            or the title of one of your own playlists.
         max_results: Maximum tracks to export, 1-5000. Defaults to 500.
     """
     max_results = max(1, min(int(max_results), 5000))
@@ -577,6 +715,310 @@ def export_playlist(playlist: str, max_results: int = 500) -> dict:
         "json": paths["json"],
         "markdown": paths["markdown"],
         "tracks": json.loads(Path(paths["json"]).read_text())["tracks"],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Your own playlists (these need the Google sign-in)
+# --------------------------------------------------------------------------- #
+
+_PRIVACY = ("private", "unlisted", "public")
+
+
+def _playlist_summary(item: dict) -> dict:
+    return {
+        "playlist_id": item["id"],
+        "title": item["snippet"].get("title"),
+        "description": item["snippet"].get("description"),
+        "privacy": item.get("status", {}).get("privacyStatus"),
+        "item_count": item.get("contentDetails", {}).get("itemCount"),
+        "playlist_url": f"https://www.youtube.com/playlist?list={item['id']}",
+    }
+
+
+def _own_playlist(playlist: str) -> dict:
+    """The signed-in account's playlist named by URL, ID or title."""
+    playlist_id = extract_playlist_id(playlist)
+    for item in _my_playlists():
+        if item["id"] == playlist_id:
+            return item
+    raise ValueError(
+        f"{playlist!r} is not one of your own playlists, so it cannot be edited. "
+        "list_my_playlists shows the ones that can."
+    )
+
+
+def _settle(playlist_id: str, check) -> bool:
+    """Wait for an edit to show up when the playlist is read back.
+
+    YouTube answers reads from servers that lag a few seconds behind a write,
+    and an edit made against a stale list lands on the wrong entry. Wait until
+    two reads in a row show the change, for at most ~12 seconds.
+    """
+    agreed = 0
+    for _ in range(12):
+        try:
+            agreed = agreed + 1 if check(_playlist_items(playlist_id, 5000)) else 0
+        except Exception:
+            agreed = 0
+        if agreed >= 2:
+            return True
+        time.sleep(1)
+    return False
+
+
+@tool(annotations=READ)
+def sign_in_status() -> dict:
+    """Report whether this server is signed in to a Google account, which the
+    playlist editing tools and private playlists need, and how to sign in."""
+    path = str(oauth.creds_path())
+    how = (
+        "Run `youtube-helper-mcp-authorize` once in a terminal, then restart Claude. "
+        f"Instructions: {oauth.SETUP_URL}"
+    )
+    if not oauth.is_signed_in():
+        return {"signed_in": False, "sign_in_file": path, "how_to_sign_in": how}
+    try:
+        items = _request(
+            "GET", "channels", {"part": "snippet", "mine": "true"}, signed_in=True
+        ).get("items", [])
+    except Exception as exc:
+        return {"signed_in": False, "sign_in_file": path, "problem": str(exc), "how_to_sign_in": how}
+    channel = items[0]["snippet"].get("title") if items else None
+    return {"signed_in": True, "account_channel": channel, "sign_in_file": path}
+
+
+@tool(annotations=READ)
+def list_my_playlists() -> list[dict]:
+    """List every playlist in your YouTube account, private ones included.
+    YouTube Music playlists are the same playlists. Needs the Google sign-in."""
+    return [_playlist_summary(item) for item in _my_playlists()]
+
+
+@tool(annotations=WRITE)
+def create_playlist(title: str, description: str = "", privacy: str = "private") -> dict:
+    """Create a new playlist in your YouTube account. Needs the Google sign-in.
+
+    Args:
+        title: The playlist's name.
+        description: Optional description.
+        privacy: "private" (default), "unlisted" or "public".
+    """
+    if privacy not in _PRIVACY:
+        raise ValueError(f"privacy must be one of {list(_PRIVACY)}")
+    if not title.strip():
+        raise ValueError("title is empty")
+    item = _request(
+        "POST",
+        "playlists",
+        {"part": "snippet,status,contentDetails"},
+        {"snippet": {"title": title.strip(), "description": description},
+         "status": {"privacyStatus": privacy}},
+        signed_in=True,
+    )
+    _remember_playlist(item["id"], item)
+    return _playlist_summary(item)
+
+
+@tool(annotations=WRITE)
+def update_playlist(
+    playlist: str,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    privacy: Optional[str] = None,
+) -> dict:
+    """Rename one of your playlists, or change its description or privacy.
+    Leave a setting out to keep it. Needs the Google sign-in.
+
+    Args:
+        playlist: The playlist's URL, ID or title.
+        title: New name.
+        description: New description.
+        privacy: "private", "unlisted" or "public".
+    """
+    if privacy is not None and privacy not in _PRIVACY:
+        raise ValueError(f"privacy must be one of {list(_PRIVACY)}")
+    current = _own_playlist(playlist)
+    snippet = current["snippet"]
+    item = _request(
+        "PUT",
+        "playlists",
+        {"part": "snippet,status,contentDetails"},
+        {
+            "id": current["id"],
+            "snippet": {
+                "title": (title if title is not None else snippet.get("title", "")).strip(),
+                "description": description if description is not None else snippet.get("description", ""),
+            },
+            "status": {"privacyStatus": privacy or current.get("status", {}).get("privacyStatus", "private")},
+        },
+        signed_in=True,
+    )
+    _remember_playlist(item["id"], item)
+    return _playlist_summary(item)
+
+
+@tool(annotations=DESTROY)
+def delete_playlist(playlist: str) -> dict:
+    """Permanently delete one of your playlists. This cannot be undone. The
+    playlist must be named by its exact title, its URL or its ID. Needs the
+    Google sign-in.
+    """
+    current = _own_playlist(playlist)
+    named_exactly = playlist.strip().casefold() == current["snippet"]["title"].strip().casefold()
+    if not named_exactly and current["id"] not in playlist:
+        raise ValueError(
+            f"To delete, give the exact title ({current['snippet']['title']!r}), the URL or the ID."
+        )
+    _request("DELETE", "playlists", {"id": current["id"]}, signed_in=True)
+    _remember_playlist(current["id"], None)
+    return {"deleted": _playlist_summary(current)}
+
+
+@tool(annotations=WRITE)
+def add_to_playlist(
+    playlist: str,
+    videos: list[str],
+    position: Optional[int] = None,
+    skip_duplicates: bool = True,
+) -> dict:
+    """Add videos (songs, on YouTube Music) to one of your playlists. Needs the
+    Google sign-in. Each video added costs 50 of the 10,000 daily quota units.
+
+    Args:
+        playlist: The playlist's URL, ID or title.
+        videos: Video URLs or IDs, in the order to add them. YouTube Music
+            links work.
+        position: Where the first one goes, numbered from 1. Defaults to the end.
+        skip_duplicates: Leave out videos the playlist already has. Default true.
+    """
+    current = _own_playlist(playlist)
+    video_ids = [extract_video_id(v) for v in videos]
+    if not video_ids:
+        raise ValueError("videos is empty")
+    existing = _playlist_items(current["id"], 5000)
+    if position is not None and not 1 <= position <= len(existing) + 1:
+        raise ValueError(f"position must be between 1 and {len(existing) + 1}")
+    have = {v["video_id"] for v in existing}
+
+    added, skipped = [], []
+    for video_id in video_ids:
+        if skip_duplicates and video_id in have:
+            skipped.append(video_id)
+            continue
+        snippet: dict = {
+            "playlistId": current["id"],
+            "resourceId": {"kind": "youtube#video", "videoId": video_id},
+        }
+        if position is not None:
+            snippet["position"] = position - 1 + len(added)
+        item = _request(
+            "POST", "playlistItems", {"part": "snippet"}, {"snippet": snippet}, signed_in=True
+        )
+        have.add(video_id)
+        added.append(
+            {
+                "video_id": video_id,
+                "title": item["snippet"].get("title"),
+                "position": item["snippet"].get("position", 0) + 1,
+            }
+        )
+    if added:
+        wanted = {a["video_id"] for a in added}
+        _settle(current["id"], lambda items: wanted <= {v["video_id"] for v in items})
+    return {
+        "playlist": current["snippet"]["title"],
+        "playlist_id": current["id"],
+        "added": added,
+        "skipped_already_in_playlist": skipped,
+        "item_count": len(existing) + len(added),
+    }
+
+
+@tool(annotations=DESTROY)
+def remove_from_playlist(
+    playlist: str,
+    positions: Optional[list[int]] = None,
+    videos: Optional[list[str]] = None,
+) -> dict:
+    """Remove entries from one of your playlists, by position, by video, or
+    both. Needs the Google sign-in. Each removal costs 50 quota units.
+
+    Args:
+        playlist: The playlist's URL, ID or title.
+        positions: Positions to remove, numbered from 1 as get_playlist_items shows.
+        videos: Video URLs or IDs to remove; every copy in the playlist goes.
+    """
+    if not positions and not videos:
+        raise ValueError("Give positions, videos, or both")
+    current = _own_playlist(playlist)
+    existing = _playlist_items(current["id"], 5000)
+    doomed: dict[str, dict] = {}
+    for pos in positions or []:
+        if not 1 <= pos <= len(existing):
+            raise ValueError(f"Position {pos} is out of range (playlist has {len(existing)} entries)")
+        doomed[existing[pos - 1]["_item_id"]] = existing[pos - 1]
+    for video in videos or []:
+        video_id = extract_video_id(video)
+        matches = [v for v in existing if v["video_id"] == video_id]
+        if not matches:
+            raise ValueError(f"{video} is not in the playlist")
+        for match in matches:
+            doomed[match["_item_id"]] = match
+    for item_id in doomed:
+        _request("DELETE", "playlistItems", {"id": item_id}, signed_in=True)
+    _settle(current["id"], lambda items: not ({v["_item_id"] for v in items} & set(doomed)))
+    return {
+        "playlist": current["snippet"]["title"],
+        "playlist_id": current["id"],
+        "removed": [
+            {"position": v["position"], "video_id": v["video_id"], "title": v["title"]}
+            for v in sorted(doomed.values(), key=lambda v: v["position"])
+        ],
+        "item_count": len(existing) - len(doomed),
+    }
+
+
+@tool(annotations=WRITE)
+def move_in_playlist(playlist: str, from_position: int, to_position: int) -> dict:
+    """Move one entry to a new position in one of your playlists (positions
+    numbered from 1). Needs the Google sign-in. Costs 50 quota units.
+
+    Args:
+        playlist: The playlist's URL, ID or title.
+        from_position: Where the entry is now.
+        to_position: Where it should end up.
+    """
+    current = _own_playlist(playlist)
+    existing = _playlist_items(current["id"], 5000)
+    for pos in (from_position, to_position):
+        if not 1 <= pos <= len(existing):
+            raise ValueError(f"Position {pos} is out of range (playlist has {len(existing)} entries)")
+    entry = existing[from_position - 1]
+    _request(
+        "PUT",
+        "playlistItems",
+        {"part": "snippet"},
+        {
+            "id": entry["_item_id"],
+            "snippet": {
+                "playlistId": current["id"],
+                "resourceId": {"kind": "youtube#video", "videoId": entry["video_id"]},
+                "position": to_position - 1,
+            },
+        },
+        signed_in=True,
+    )
+    _settle(
+        current["id"],
+        lambda items: len(items) >= to_position
+        and items[to_position - 1]["_item_id"] == entry["_item_id"],
+    )
+    return {
+        "playlist": current["snippet"]["title"],
+        "playlist_id": current["id"],
+        "moved": {"video_id": entry["video_id"], "title": entry["title"],
+                  "from_position": from_position, "to_position": to_position},
     }
 
 

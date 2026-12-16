@@ -3,7 +3,8 @@ An MCP to help with things in Youtube, may require a personal API key.
 
 Claude can't watch video through this server. It reads a video's
 **transcript** and **metadata** instead, and can search YouTube, read channels,
-and read and export public playlists.
+and read and export playlists. With an optional Google sign-in it can also
+read your private playlists and create and edit playlists in your account.
 
 ## What it supports
 
@@ -16,10 +17,18 @@ and read and export public playlists.
 | | `get_channel_uploads` | A channel's recent uploads, newest first, up to 200 |
 | Playlists | `get_playlist_items` | Any **public** playlist, YouTube Music links included, up to 5000 tracks, with clean artist names (not "X - Topic") |
 | | `export_playlist` | Writes the playlist as JSON + Markdown to a folder on your machine (see [Settings](#settings)) |
+| Your account ([sign-in](#signing-in-to-edit-your-playlists) needed) | `sign_in_status` | Whether the server is signed in to Google, and how to sign in |
+| | `list_my_playlists` | Every playlist in your account, private ones included |
+| | `create_playlist`, `update_playlist`, `delete_playlist` | Make a playlist, rename it or change its description or privacy, or delete it |
+| | `add_to_playlist` | Add videos or songs by URL or ID, at the end or at a position; skips ones already there |
+| | `remove_from_playlist` | Remove entries by position or by video |
+| | `move_in_playlist` | Move an entry to a new position |
 
-Videos accept any URL form or a bare ID. Channels accept an ID, `@handle`, URL or name. Playlists accept any URL with `list=`.
+Videos accept any URL form or a bare ID. Channels accept an ID, `@handle`, URL or name. Playlists accept any URL with `list=` or a bare ID.
 
-**Limits:** public data only (no private playlists, Watch Later, Liked videos or subscriptions). Search stops at 50 results and costs 100 of your 10,000 daily quota units per call. Transcripts only exist where the video has captions.
+**When signed in to Google**, `get_playlist_items` and `export_playlist` also read your private playlists and Liked videos, and every playlist tool accepts the **title** of one of your own playlists (for example `"Road trip"`). YouTube and YouTube Music share playlists, so this edits your YouTube Music playlists too.
+
+**Limits:** without the sign-in, public data only. Watch Later and subscriptions are never reachable. Search stops at 50 results and costs 100 of your 10,000 daily quota units per call; each playlist edit costs 50. Transcripts only exist where the video has captions.
 
 ## Quick install
 
@@ -218,13 +227,66 @@ of these:
 | `are blocked` | The key is restricted to a different API | In step 4, tick **YouTube Data API v3** |
 | `quotaExceeded` | You've used the day's 10,000 units | Wait for the reset at midnight Pacific time. Use `get_channel_uploads` instead of `search_videos` where you can |
 
+## Signing in to edit your playlists
+
+This part is optional. An API key can only read public data. To read your
+private playlists or change any playlist, the server needs your permission on
+your Google account, which Google grants through a sign-in (OAuth). It is free.
+
+### 1. Create an OAuth client
+
+In the [Google Cloud Console](https://console.cloud.google.com/), in the same
+project as your API key (or any project with the YouTube Data API v3 enabled):
+
+1. Open **APIs & Services → OAuth consent screen** and set it up. Choose
+   **External**, give it any name, and add your own Google account under
+   **Test users**.
+2. Open **APIs & Services → Credentials → Create credentials → OAuth client
+   ID**, and choose the application type **Desktop app**.
+3. Copy the **Client ID** and **Client secret** it shows.
+
+### 2. Sign in
+
+Run this in a terminal on the machine where the server is installed:
+
+```bash
+youtube-helper-mcp-authorize
+```
+
+If the command isn't found, run it by its full path:
+`"$(uv tool dir --bin)/youtube-helper-mcp-authorize"`.
+
+It asks for the client ID and secret, opens your browser, and you approve
+access. Google warns that the app is unverified, which is expected for an app
+you made yourself: choose **Advanced → Go to (your app name)**. The sign-in is
+saved to `~/.youtube-helper-mcp/google_credentials.json`, readable only by you.
+
+Restart Claude, then ask it to call `sign_in_status`.
+
+### Things to know
+
+- **The sign-in can expire after 7 days.** Google does this for OAuth apps
+  whose consent screen is still in **Testing**. On the consent screen page,
+  choose **Publish app** to make it last. You don't need Google's verification
+  for an app only you use.
+- **With the sign-in, the API key is optional.** The server uses the sign-in
+  for every call when it has one. If the sign-in breaks and a key is set,
+  public tools keep working on the key.
+- **Edits take a few seconds.** YouTube shows a change with a short delay, so
+  each editing tool waits until the change is visible before it answers.
+- **The sign-in grants full access to your YouTube account** (Google has no
+  narrower permission that covers playlists). Keep the file private. To
+  withdraw access, remove the app at
+  [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+
 ## Settings
 
 Set these in the same `env` block as the API key (`-e NAME=value` for Claude Code).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `YOUTUBE_API_KEY` | — | YouTube Data API v3 key. Required for every tool except `get_transcript`. |
+| `YOUTUBE_API_KEY` | — | YouTube Data API v3 key. Required for every tool except `get_transcript`, unless you have [signed in](#signing-in-to-edit-your-playlists). |
+| `YOUTUBE_OAUTH_FILE` | `~/.youtube-helper-mcp/google_credentials.json` | Where the Google sign-in is stored. |
 | `YOUTUBE_EXPORT_DIR` | `~/youtube-helper-mcp/playlists` | Where `export_playlist` writes its files. |
 
 ## Notes
@@ -245,7 +307,7 @@ after the playlist title. If a file with that name already holds a *different*
 playlist, the playlist ID is added to the name, so nothing gets overwritten.
 
 **Errors.** Tool errors reach Claude with their full message (for example
-`quotaExceeded` or "Watch Later is a private playlist"), so it can tell you
+`quotaExceeded` or "Watch Later cannot be read"), so it can tell you
 what went wrong.
 
 ## Run it from a local copy (development)

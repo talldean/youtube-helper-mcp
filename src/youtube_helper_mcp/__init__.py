@@ -1,1 +1,1 @@
-"""youtube-helper-mcp — an MCP server for reading YouTube."""
+"""youtube-helper-mcp — an MCP server for YouTube."""
