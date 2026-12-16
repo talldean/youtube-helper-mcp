@@ -5,6 +5,39 @@ Claude can't watch video through this server. It reads a video's
 **transcript** and **metadata** instead, and can search YouTube, read channels,
 and read and export public playlists.
 
+## Quick install
+
+Works on macOS, Linux and Windows, for both Claude Code and Claude Desktop.
+Details for each step are under [Install](#install).
+
+1. **Install uv:** `brew install uv` (or see [uv's installer](https://docs.astral.sh/uv/getting-started/installation/)).
+2. **Install the server:**
+   `uv tool install https://github.com/talldean/youtube-helper-mcp/archive/refs/heads/main.zip`
+3. **Get a free YouTube API key** (about five minutes): [Getting a YouTube API key](#getting-a-youtube-api-key).
+   You can skip this at first; `get_transcript` works without one.
+4. **Add it to Claude:**
+   - Claude Code: `claude mcp add youtube-helper -s user -e YOUTUBE_API_KEY=YOUR_KEY -- "$(uv tool dir --bin)/youtube-helper-mcp"`
+   - Claude Desktop: add the JSON entry in [4b. Claude Desktop](#4b-claude-desktop), then restart the app.
+5. **Check it:** `claude mcp list` shows `youtube-helper ... ✔ Connected`.
+
+To update later: `uv tool upgrade youtube-helper-mcp`, then restart Claude.
+
+### For AI agents installing this
+
+- Run steps 1–2 and 4–5 yourself. Ask the user for the API key, or walk them
+  through [getting one](#getting-a-youtube-api-key); you can't create one for them.
+  If they don't have one yet, install without it (leave out `-e YOUTUBE_API_KEY=…`)
+  and add it later.
+- The key goes only in the user's Claude config. Never write it into this
+  repo, a commit, or a file you create.
+- Use `uv tool install` from the zip URL above, not `uvx --from git+https://…`.
+  That form fails on this repo (see the note in [Install](#2-install-the-server)).
+- Claude Desktop's config needs an absolute path. Get it from
+  `echo "$(uv tool dir --bin)/youtube-helper-mcp"` and don't use `~` or `$HOME`.
+  Editing it takes effect only after the user fully quits and reopens the app.
+- To confirm it works, call `get_transcript` on `dQw4w9WgXcQ` (no key needed),
+  then `get_video_metadata` on the same ID (needs the key).
+
 ## What it supports
 
 | Area | Tool | What it does |
@@ -57,14 +90,9 @@ echo "$(uv tool dir --bin)/youtube-helper-mcp"
 
 ### 3. Get a YouTube Data API key
 
-Only `get_transcript` works without one.
-
-1. In the [Google Cloud Console](https://console.cloud.google.com/), create or pick a project.
-2. **APIs & Services → Library** → enable **YouTube Data API v3**.
-3. **APIs & Services → Credentials → Create Credentials → API key**.
-4. Restrict the key to the YouTube Data API v3, so a leaked key can't be used for anything else.
-
-The key goes in your Claude config files, never in this repo.
+Only `get_transcript` works without one. It's free and takes about five
+minutes; follow [Getting a YouTube API key](#getting-a-youtube-api-key) below.
+You can do this step later and add the key to your config then.
 
 ### 4a. Claude Code
 
@@ -114,6 +142,81 @@ uv tool upgrade youtube-helper-mcp
 
 Then restart Claude Desktop, or start a new Claude Code session. This works
 while Claude and other uv-run servers are running.
+
+## Getting a YouTube API key
+
+The key lets this server use Google's **YouTube Data API v3**. Everything here
+is free: you need a Google account, but no credit card or billing setup. You
+get 10,000 quota units a day, which covers about 100 searches or thousands of
+other calls.
+
+### 1. Open Google Cloud and make a project
+
+Go to the [Google Cloud Console](https://console.cloud.google.com/) and sign in
+with any Google account. The first time, Google asks you to pick a country and
+accept its terms.
+
+Google keeps API keys inside **projects**, which are just folders. Use the
+project picker at the top of the page → **New project**, name it something like
+`youtube-helper`, and click **Create**. Make sure the new project is selected in
+the picker before you go on.
+
+### 2. Turn on the YouTube Data API
+
+Open the [YouTube Data API v3 page](https://console.cloud.google.com/apis/library/youtube.googleapis.com)
+and click **Enable**. If this step is skipped, every call fails with an
+"API has not been used in project … or it is disabled" error.
+
+### 3. Create the key
+
+Open [Credentials](https://console.cloud.google.com/apis/credentials) →
+**Create credentials** → **API key**. Google shows a long string starting
+with `AIza`. That's your key. Copy it.
+
+### 4. Restrict the key (recommended)
+
+On the Credentials page, click the key's name. Under **API restrictions**,
+choose **Restrict key**, tick **YouTube Data API v3**, and **Save**. Then a key
+that leaks can only read public YouTube data and can't be used for any other
+Google service.
+
+Leave **Application restrictions** at **None**. The other options (websites,
+IP addresses, apps) block a server running on your own computer.
+
+### 5. Test it (optional)
+
+Replace `YOUR_KEY` and run:
+
+```bash
+curl -s "https://www.googleapis.com/youtube/v3/videos?part=snippet&id=dQw4w9WgXcQ&key=YOUR_KEY" | head -c 300
+```
+
+A working key prints JSON that includes `"title": "Rick Astley - Never Gonna Give You Up…`.
+New keys can take a minute or two to start working.
+
+### 6. Add it to Claude
+
+Put the key in your Claude config as shown in [4a](#4a-claude-code) or
+[4b](#4b-claude-desktop). If you already added the server without a key, in
+Claude Code run `claude mcp remove youtube-helper -s user` and add it again
+with `-e YOUTUBE_API_KEY=…`. In Claude Desktop, add the `env` block and restart.
+
+**Keep the key private.** It goes in your Claude config files only. Don't
+paste it into a repo, an issue, or a shared document. If it leaks, delete it on
+the Credentials page and create a new one.
+
+### When something goes wrong
+
+The server passes Google's error message through to Claude, so you'll see one
+of these:
+
+| Message contains | What it means | Fix |
+|---|---|---|
+| `YOUTUBE_API_KEY is not set` | The server started without a key | Add the key to your Claude config (step 6) and restart |
+| `API key not valid` | The key is mistyped, or was deleted | Copy it again from the Credentials page. Watch for missing characters or extra spaces |
+| `has not been used in project` or `is disabled` | The YouTube Data API isn't enabled for the key's project | Do step 2 in the **same** project that holds the key, then wait a minute |
+| `are blocked` | The key is restricted to a different API | In step 4, tick **YouTube Data API v3** |
+| `quotaExceeded` | You've used the day's 10,000 units | Wait for the reset at midnight Pacific time. Use `get_channel_uploads` instead of `search_videos` where you can |
 
 ## Settings
 

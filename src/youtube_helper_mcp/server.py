@@ -87,9 +87,9 @@ def _api_get(endpoint: str, **params) -> dict:
     """Call a YouTube Data API v3 endpoint, injecting the API key."""
     if not YOUTUBE_API_KEY:
         raise RuntimeError(
-            "YOUTUBE_API_KEY is not set. Enable the YouTube Data API v3 and create a "
-            "key at https://console.cloud.google.com/apis/credentials, then set it as "
-            "an environment variable for this server."
+            "YOUTUBE_API_KEY is not set, so only get_transcript works. Getting a "
+            "free key takes about five minutes; step-by-step instructions: "
+            "https://github.com/talldean/youtube-helper-mcp#getting-a-youtube-api-key"
         )
 
     response = requests.get(
