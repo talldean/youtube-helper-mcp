@@ -5,6 +5,22 @@ Claude can't watch video through this server. It reads a video's
 **transcript** and **metadata** instead, and can search YouTube, read channels,
 and read and export public playlists.
 
+## What it supports
+
+| Area | Tool | What it does |
+|---|---|---|
+| Single video | `get_video_metadata` | Title, channel, description, tags, duration, view/like/comment counts |
+| | `get_transcript` | Captions as plain text, optionally with `[mm:ss]` timestamps, with a language preference (no API key needed) |
+| Discovery | `search_videos` | Search by query; can sort by relevance/date/views/rating/title, limit to one channel, or limit by date |
+| | `get_channel_info` | Subscriber, video and view counts, handle, country |
+| | `get_channel_uploads` | A channel's recent uploads, newest first, up to 200 |
+| Playlists | `get_playlist_items` | Any **public** playlist, YouTube Music links included, up to 5000 tracks, with clean artist names (not "X - Topic") |
+| | `export_playlist` | Writes the playlist as JSON + Markdown to a folder on your machine (see [Settings](#settings)) |
+
+Videos accept any URL form or a bare ID. Channels accept an ID, `@handle`, URL or name. Playlists accept any URL with `list=`.
+
+**Limits:** public data only (no private playlists, Watch Later, Liked videos or subscriptions). Search stops at 50 results and costs 100 of your 10,000 daily quota units per call. Transcripts only exist where the video has captions.
+
 ## Quick install
 
 Works on macOS, Linux and Windows, for both Claude Code and Claude Desktop.
@@ -37,22 +53,6 @@ To update later: `uv tool upgrade youtube-helper-mcp`, then restart Claude.
   Editing it takes effect only after the user fully quits and reopens the app.
 - To confirm it works, call `get_transcript` on `dQw4w9WgXcQ` (no key needed),
   then `get_video_metadata` on the same ID (needs the key).
-
-## What it supports
-
-| Area | Tool | What it does |
-|---|---|---|
-| Single video | `get_video_metadata` | Title, channel, description, tags, duration, view/like/comment counts |
-| | `get_transcript` | Captions as plain text, optionally with `[mm:ss]` timestamps, with a language preference (no API key needed) |
-| Discovery | `search_videos` | Search by query; can sort by relevance/date/views/rating/title, limit to one channel, or limit by date |
-| | `get_channel_info` | Subscriber, video and view counts, handle, country |
-| | `get_channel_uploads` | A channel's recent uploads, newest first, up to 200 |
-| Playlists | `get_playlist_items` | Any **public** playlist, YouTube Music links included, up to 5000 tracks, with clean artist names (not "X - Topic") |
-| | `export_playlist` | Writes the playlist as JSON + Markdown to a folder on your machine (see [Settings](#settings)) |
-
-Videos accept any URL form or a bare ID. Channels accept an ID, `@handle`, URL or name. Playlists accept any URL with `list=`.
-
-**Limits:** public data only (no private playlists, Watch Later, Liked videos or subscriptions). Search stops at 50 results and costs 100 of your 10,000 daily quota units per call. Transcripts only exist where the video has captions.
 
 ## Install
 
