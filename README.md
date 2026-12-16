@@ -23,10 +23,9 @@ Videos accept any URL form or a bare ID. Channels accept an ID, `@handle`, URL o
 
 ## Install
 
-The server runs with [uv](https://docs.astral.sh/uv/)'s `uvx` command, which
-downloads it from this GitHub repo and runs it. You don't clone anything or
-manage a Python environment. Each machine needs two things: uv, and one config
-entry per Claude app.
+Each machine needs three things: [uv](https://docs.astral.sh/uv/), one install
+command, and one config entry per Claude app. You don't clone anything or
+manage a Python environment.
 
 ### 1. Install uv (once per machine)
 
@@ -38,18 +37,25 @@ No Homebrew, or not on a Mac? Use `curl -LsSf https://astral.sh/uv/install.sh | 
 on macOS/Linux, or see [uv's install page](https://docs.astral.sh/uv/getting-started/installation/)
 for Windows.
 
-Then find where `uvx` landed. You'll need this full path below, because Claude
-starts servers with a minimal `PATH` and a bare `uvx` may not be found:
+### 2. Install the server
 
 ```bash
-which uvx
+uv tool install https://github.com/talldean/youtube-helper-mcp/archive/refs/heads/main.zip
 ```
 
-It's usually `/opt/homebrew/bin/uvx` (Apple-Silicon Homebrew),
-`/usr/local/bin/uvx` (Intel Homebrew) or `~/.local/bin/uvx` (the curl installer).
-On Windows, run `where uvx` instead.
+This puts a `youtube-helper-mcp` command in uv's tool folder (on macOS/Linux,
+`~/.local/bin`). To print the exact path for this machine:
 
-### 2. Get a YouTube Data API key
+```bash
+echo "$(uv tool dir --bin)/youtube-helper-mcp"
+```
+
+> **Why a zip link instead of `git+https://…`?** This repo uses git's SHA-256
+> format. Git and GitHub handle that fine, but uv's built-in git downloader
+> only speaks SHA-1 and fails with "mismatched algorithms". The zip link
+> doesn't use git at all.
+
+### 3. Get a YouTube Data API key
 
 Only `get_transcript` works without one.
 
@@ -60,19 +66,19 @@ Only `get_transcript` works without one.
 
 The key goes in your Claude config files, never in this repo.
 
-### 3a. Claude Code
+### 4a. Claude Code
 
-One command. Replace `YOUR_KEY`, and `/opt/homebrew/bin/uvx` if `which uvx`
-printed something else:
+Replace `YOUR_KEY` and run:
 
 ```bash
-claude mcp add youtube-helper -s user -e YOUTUBE_API_KEY=YOUR_KEY -- /opt/homebrew/bin/uvx --from git+https://github.com/talldean/youtube-helper-mcp youtube-helper-mcp
+claude mcp add youtube-helper -s user -e YOUTUBE_API_KEY=YOUR_KEY -- "$(uv tool dir --bin)/youtube-helper-mcp"
 ```
 
-`-s user` makes it available in every project. Check it with `claude mcp list`,
-which should show `youtube-helper ... ✔ Connected`.
+Your shell fills in the full path, so this works unchanged on any Mac or
+Linux machine. `-s user` makes it available in every project. Check it with
+`claude mcp list`, which should show `youtube-helper ... ✔ Connected`.
 
-### 3b. Claude Desktop
+### 4b. Claude Desktop
 
 Open the config file (**Settings → Developer → Edit Config** in the app, or
 directly):
@@ -80,19 +86,15 @@ directly):
 - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
 
-Add this inside `"mcpServers"` (create that key if the file doesn't have it),
-then fully quit and reopen Claude Desktop:
+Add this inside `"mcpServers"` (create that key if the file doesn't have it).
+Use the **full path** that step 2 printed: this file doesn't expand `~` or
+`$HOME`. Then fully quit and reopen Claude Desktop.
 
 ```json
 {
   "mcpServers": {
     "youtube-helper": {
-      "command": "/opt/homebrew/bin/uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/talldean/youtube-helper-mcp",
-        "youtube-helper-mcp"
-      ],
+      "command": "/Users/YOUR_USERNAME/.local/bin/youtube-helper-mcp",
       "env": {
         "YOUTUBE_API_KEY": "YOUR_KEY"
       }
@@ -101,17 +103,17 @@ then fully quit and reopen Claude Desktop:
 }
 ```
 
-The first start takes a few seconds while uv downloads the server and its
-dependencies. Later starts use uv's cache.
+On Windows the command is `C:\\Users\\YOUR_USERNAME\\.local\\bin\\youtube-helper-mcp.exe`
+(backslashes doubled, because it's JSON).
 
 ### Updating
 
-uv caches the download, so you won't get new versions on your own. To update,
-clear the cache and restart Claude:
-
 ```bash
-uv cache clean youtube-helper-mcp
+uv tool upgrade youtube-helper-mcp
 ```
+
+Then restart Claude Desktop, or start a new Claude Code session. This works
+while Claude and other uv-run servers are running.
 
 ## Settings
 
